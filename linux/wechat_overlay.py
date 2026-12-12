@@ -234,16 +234,34 @@ class Overlay:
         self.buttons[2].configure(text={"light": "☀", "dark": "☾"}.get(self.mode, "◐"))
 
     def dismiss_menu(self):
-        if self.menu is not None and self.menu.winfo_ismapped():
-            self.menu.unpost()
-            self.menu.grab_release()
+        menu = self.menu
+        if menu is None or not menu.winfo_ismapped():
+            return
+        try:
+            # Use the normal Tk menu teardown to restore focus and the prior grab.
+            menu.tk.call("::tk::MenuUnpost", str(menu))
+        except self.tk.TclError:
+            menu.unpost()
+            menu.grab_release()
+
+    def dismiss_outside_menu(self, event):
+        menu = event.widget
+        x = event.x_root - menu.winfo_rootx()
+        y = event.y_root - menu.winfo_rooty()
+        if 0 <= x < menu.winfo_width() and 0 <= y < menu.winfo_height():
+            return None
+        self.dismiss_menu()
+        return "break"
 
     def menu_at(self, widget, populate):
         if self.menu is not None:
+            self.dismiss_menu()
             self.menu.destroy()
         menu = self.tk.Menu(self.root, tearoff=False)
         self.menu = menu
         populate(menu)
+        # Tk sends outside clicks to the posted popup while its grab is active.
+        menu.bind("<ButtonPress>", self.dismiss_outside_menu)
         menu.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + SIZE)
 
     def open_audio(self, widget):

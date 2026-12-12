@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Only run this synthetic integration test with a dedicated Xvfb display."""
 import ctypes as C
+import ctypes.util
 import os
 from pathlib import Path
 import shutil
@@ -22,21 +23,35 @@ def assert_synthetic_display():
 def check():
     import tkinter as tk
     import wechat_overlay
+    from audio_backend import Source
     from x11_backend import Rect, X11
 
     class FakeAudio:
         def __init__(self, _selection):
             self.target = None
+            self.selections = []
 
         def set_target(self, pid):
             self.target = pid
+
+        def refresh(self):
+            pass
+
+        def snapshot(self):
+            return (Source(1, "test.current", "Current mic"), Source(2, "test.next", "Other mic")), "Synthetic inputs"
+
+        def select(self, name):
+            self.selections.append(name)
 
         def close(self):
             pass
 
     class TestingSettings:
         anchors = [[175, 45], [63, 45], [99, 25]]
-        input = None
+        input = "test.current"
+
+        def save(self):
+            pass
 
     def wait_until(root, condition):
         end = time.monotonic() + 1.2
@@ -45,7 +60,7 @@ def check():
             if condition():
                 return
             time.sleep(0.012)
-        raise AssertionError("The overlay did not reach the expected geometry.")
+        raise AssertionError("The overlay did not reach the expected UI state.")
 
     root = tk.Tk()
     root.withdraw()
@@ -59,6 +74,20 @@ def check():
     lib.XMoveResizeWindow.argtypes = [d, w, i, i, C.c_uint, C.c_uint]
     lib.XSync.argtypes = [d, i]
     lib.XDestroyWindow.argtypes = [d, w]
+
+    xtst = C.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+    xtst.XTestFakeMotionEvent.argtypes = [d, i, i, i, w]
+    xtst.XTestFakeButtonEvent.argtypes = [d, C.c_uint, i, w]
+
+    def pointer_at(x, y):
+        assert xtst.XTestFakeMotionEvent(x11.display, 0, x, y, 0)
+        lib.XSync(x11.display, 0)
+        root.update()
+
+    def press(button, down):
+        assert xtst.XTestFakeButtonEvent(x11.display, button, int(down), 0)
+        lib.XSync(x11.display, 0)
+        root.update()
 
     test_window = lib.XCreateSimpleWindow(x11.display, x11.root, 60, 50, 680, 460, 0, 0, 0xf5f5f5)
     app = None
@@ -95,13 +124,41 @@ def check():
 
         wait_until(root, lambda: positioned(((235, 465), (677, 465), (641, 75))))
         assert app.mode == "light"
+
+        def popup(anchor):
+            pointer_at(*anchor)
+            press(1, True)
+            press(1, False)
+            wait_until(root, lambda: app.menu is not None and app.menu.winfo_ismapped())
+            return app.menu
+
+        for anchor, dismiss_button in (((235, 465), 1), ((677, 465), 3)):
+            menu = popup(anchor)
+            pointer_at(90, 90)  # Still inside the same WeChat window, outside its menu.
+            try:
+                press(dismiss_button, True)
+                wait_until(root, lambda: not menu.winfo_ismapped())
+            finally:
+                press(dismiss_button, False)
+            assert app.settings.input == "test.current" and not app.audio.selections
+            assert root.grab_current() is None
+
+        menu = popup((235, 465))
+        x = menu.winfo_rootx() + menu.winfo_width() // 2
+        y = menu.winfo_rooty() + (menu.yposition(4) + menu.yposition(5)) // 2
+        pointer_at(x, y)
+        press(1, True)
+        press(1, False)
+        wait_until(root, lambda: not menu.winfo_ismapped())
+        assert app.settings.input == "test.next" and app.audio.selections == ["test.next"]
+        assert root.grab_current() is None
         lib.XMoveResizeWindow(x11.display, test_window, 120, 80, 740, 520)
         lib.XSync(x11.display, 0)
         wait_until(root, lambda: positioned(((295, 555), (797, 555), (761, 105))))
         property_set(x11.root, "_NET_ACTIVE_WINDOW", "WINDOW", 0)
         lib.XSync(x11.display, 0)
         wait_until(root, lambda: all(not widget.winfo_ismapped() for widget in app.widgets))
-        print("Linux X11/Tk smoke passed: native geometry, three controls, owner tracking, resize, measured light mode and foreground hide.")
+        print("Linux X11/Tk smoke passed: native geometry, three controls, owner tracking, resize, measured light mode, outside-click dismissal, inside selection and foreground hide.")
     finally:
         lib.XDestroyWindow(x11.display, test_window)
         lib.XSync(x11.display, 0)

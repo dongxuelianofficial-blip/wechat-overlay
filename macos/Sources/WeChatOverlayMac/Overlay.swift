@@ -67,6 +67,34 @@ private final class FloatingButton: NSPanel {
     }
 }
 
+@MainActor
+private final class FloatingInputMenuTracking: NSObject, NSMenuDelegate {
+    private weak var trackedMenu: NSMenu?
+    private var mouseMonitor: Any?
+
+    func menuWillOpen(_ menu: NSMenu) {
+        stopTracking()
+        trackedMenu = menu
+        let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // AppKit handles events dispatched inside this process, including native item selection.
+        // The global monitor receives only clicks delivered to other apps, on the main thread.
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: buttons) { [weak self, weak menu] _ in
+            guard let self, let menu, self.trackedMenu === menu else { return }
+            self.stopTracking()
+            menu.cancelTrackingWithoutAnimation()
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if trackedMenu === menu { stopTracking() }
+    }
+
+    func stopTracking() {
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        mouseMonitor = nil
+        trackedMenu = nil
+    }
+}
 private final class CalibrationView: NSView {
     var hint = "" { didSet { needsDisplay = true } }
     var clicked: ((CGPoint) -> Void)?
@@ -100,6 +128,7 @@ final class OverlayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let anchorKey = "widgetAnchors.v1"
     private let appearance = NativeAppearance()
+    private let inputMenuTracking = FloatingInputMenuTracking()
     private var statusItem: NSStatusItem?
     private var tracker: WindowTracker?
     private var buttons: [Widget: FloatingButton] = [:]
@@ -292,6 +321,8 @@ final class OverlayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showInputOptions(_ sender: NSButton) {
         let menu = makeInputMenu()
+        menu.delegate = inputMenuTracking
+        defer { inputMenuTracking.stopTracking() }
         menu.popUp(positioning: nil, at: CGPoint(x: 0, y: sender.bounds.height), in: sender)
     }
 

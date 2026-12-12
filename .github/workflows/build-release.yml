@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-tk libx11-6 pulseaudio-utils desktop-file-utils xvfb xauth
+          sudo apt-get install -y --no-install-recommends python3-tk libx11-6 pulseaudio-utils desktop-file-utils xvfb xauth libxtst6
       - name: Test Linux helper and package
         shell: bash
         run: |

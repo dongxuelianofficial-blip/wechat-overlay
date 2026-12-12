@@ -34,7 +34,9 @@ internal static class WeixinOverlay
         private readonly Stopwatch elapsed = Stopwatch.StartNew();
         private readonly WindowsFormsSynchronizationContext uiContext = new WindowsFormsSynchronizationContext();
         private readonly Native.WinEventCallback windowEvent;
+        private readonly Native.MouseHookCallback menuMouseEvent;
         private ContextMenuStrip microphoneMenu;
+        private IntPtr menuMouseHook;
         private Target target;
         private bool changingTheme, interactiveMove, capturePending, exiting;
         private Rectangle lastBounds;
@@ -66,6 +68,7 @@ internal static class WeixinOverlay
             tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "微信窗口助手",
                 ContextMenuStrip = trayMenu, Visible = true };
             windowEvent = HandleWindowEvent;
+            menuMouseEvent = HandleMenuMouse;
             timer = new System.Windows.Forms.Timer { Interval = 130 };
             timer.Tick += delegate { UpdateOverlay(); };
             timer.Start();
@@ -353,6 +356,7 @@ internal static class WeixinOverlay
                     AddDevice(menu, device.Name, device.Id, current, allRolesAgree, pid);
                 menu.Closed += delegate
                 {
+                    StopMenuMouseHook();
                     microphoneMenu = null;
                     nextCapture = 0;
                     BeginDispose(menu);
@@ -360,13 +364,53 @@ internal static class WeixinOverlay
                 microphoneMenu = menu;
                 geometryVersion++;
                 menu.Show(source, new Point(source.Width, source.Height / 2), ToolStripDropDownDirection.AboveLeft);
+                if (ReferenceEquals(microphoneMenu, menu) && menu.Visible)
+                    menuMouseHook = Native.SetWindowsHookEx(Native.LowLevelMouse, menuMouseEvent,
+                        Native.GetModuleHandle(null), 0);
             }
             catch (Exception error)
             {
+                StopMenuMouseHook();
                 if (microphoneMenu != null) microphoneMenu.Dispose();
                 microphoneMenu = null;
                 Warn("无法读取微信的麦克风。 " + error.Message);
             }
+        }
+
+        private IntPtr HandleMenuMouse(int code, IntPtr message, IntPtr data)
+        {
+            long input = message.ToInt64();
+            var menu = microphoneMenu;
+            var owner = target;
+            if (code == 0 && !exiting && menu != null && owner != null && data != IntPtr.Zero &&
+                (input == Native.LeftButtonDown || input == Native.RightButtonDown))
+            {
+                // MSLLHOOKSTRUCT starts with the click's screen-space POINT.
+                var point = new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, sizeof(int)));
+                if (!menu.Bounds.Contains(point))
+                {
+                    try
+                    {
+                        uiContext.Post(delegate
+                        {
+                            if (exiting || !ReferenceEquals(microphoneMenu, menu) || !menu.Visible ||
+                                target != owner || !owner.IsAlive) return;
+                            var window = Native.WindowFromPhysicalPoint(point);
+                            if (window != IntPtr.Zero && Native.GetAncestor(window, 2) == owner.Window)
+                                menu.Close(ToolStripDropDownCloseReason.AppClicked);
+                        }, null);
+                    }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            return Native.CallNextHookEx(IntPtr.Zero, code, message, data);
+        }
+
+        private void StopMenuMouseHook()
+        {
+            if (menuMouseHook == IntPtr.Zero) return;
+            Native.UnhookWindowsHookEx(menuMouseHook);
+            menuMouseHook = IntPtr.Zero;
         }
 
         private void BeginDispose(ContextMenuStrip menu)
@@ -450,6 +494,7 @@ internal static class WeixinOverlay
         {
             exiting = true;
             StopWatching();
+            StopMenuMouseHook();
             timer.Stop();
             tray.Visible = false;
             base.ExitThreadCore();
@@ -460,6 +505,7 @@ internal static class WeixinOverlay
             if (disposing)
             {
                 StopWatching();
+                StopMenuMouseHook();
                 timer.Dispose();
                 uiContext.Dispose();
                 if (microphoneMenu != null) microphoneMenu.Dispose();
@@ -753,6 +799,18 @@ internal static class WeixinOverlay
     {
         internal const uint MoveSizeStart = 0x000a, MoveSizeEnd = 0x000b, LocationChange = 0x800b;
         internal const uint TranslateFlags = 0x0001 | 0x0004 | 0x0010 | 0x0200;
+        internal const int LowLevelMouse = 14, LeftButtonDown = 0x0201, RightButtonDown = 0x0204;
+
+        internal delegate IntPtr MouseHookCallback(int code, IntPtr message, IntPtr data);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern IntPtr SetWindowsHookEx(int type, MouseHookCallback callback, IntPtr module, uint threadId);
+        [DllImport("user32.dll")]
+        internal static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        internal static extern IntPtr GetModuleHandle(string module);
 
         internal delegate void WinEventCallback(IntPtr hook, uint kind, IntPtr window, int objectId,
             int childId, uint threadId, uint eventTime);
