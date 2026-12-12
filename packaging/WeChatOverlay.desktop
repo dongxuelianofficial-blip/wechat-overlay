@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WeChat Overlay
+Name[zh_CN]=微信窗口浮层
+Comment=Launch the floating WeChat controls
+Icon=applications-utilities
+Exec=python3 -c "import os,sys; from urllib.parse import urlsplit,unquote; p=urlsplit(sys.argv[1]); f=unquote(p.path) if p.scheme=='file' else sys.argv[1]; os.execv('/bin/bash',['bash',os.path.join(os.path.dirname(os.path.realpath(f)),'launch.sh')])" %k
+Terminal=true
+StartupNotify=false
+Categories=Utility;
