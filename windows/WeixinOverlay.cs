@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class WeixinOverlay
@@ -36,6 +37,7 @@ internal static class WeixinOverlay
         private readonly Native.WinEventCallback windowEvent;
         private readonly Native.MouseHookCallback menuMouseEvent;
         private ContextMenuStrip microphoneMenu;
+        private MicrophoneTestDialog microphoneTest;
         private IntPtr menuMouseHook;
         private Target target;
         private bool changingTheme, interactiveMove, capturePending, exiting;
@@ -354,6 +356,14 @@ internal static class WeixinOverlay
                 if (devices.Count > 0) menu.Items.Add(new ToolStripSeparator());
                 foreach (var device in devices)
                     AddDevice(menu, device.Name, device.Id, current, allRolesAgree, pid);
+                var test = new ToolStripMenuItem("试音当前麦克风…");
+                test.Click += delegate
+                {
+                    var anchor = source.Bounds;
+                    uiContext.Post(delegate { ShowMicrophoneTest(pid, anchor); }, null);
+                };
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(test);
                 menu.Closed += delegate
                 {
                     StopMenuMouseHook();
@@ -375,6 +385,21 @@ internal static class WeixinOverlay
                 microphoneMenu = null;
                 Warn("无法读取微信的麦克风。 " + error.Message);
             }
+        }
+
+        private void ShowMicrophoneTest(int processId, Rectangle anchor)
+        {
+            if (exiting) return;
+            if (microphoneTest != null)
+            {
+                microphoneTest.Activate();
+                return;
+            }
+
+            var dialog = new MicrophoneTestDialog(processId, anchor, themeMode == WeixinTheme.ThemeMode.Dark);
+            microphoneTest = dialog;
+            dialog.FormClosed += delegate { microphoneTest = null; };
+            dialog.Show();
         }
 
         private IntPtr HandleMenuMouse(int code, IntPtr message, IntPtr data)
@@ -496,6 +521,8 @@ internal static class WeixinOverlay
             StopWatching();
             StopMenuMouseHook();
             timer.Stop();
+            if (microphoneTest != null) microphoneTest.Dispose();
+            microphoneTest = null;
             tray.Visible = false;
             base.ExitThreadCore();
         }
@@ -507,6 +534,7 @@ internal static class WeixinOverlay
                 StopWatching();
                 StopMenuMouseHook();
                 timer.Dispose();
+                if (microphoneTest != null) microphoneTest.Dispose();
                 uiContext.Dispose();
                 if (microphoneMenu != null) microphoneMenu.Dispose();
                 var trayMenu = tray.ContextMenuStrip;
@@ -517,6 +545,145 @@ internal static class WeixinOverlay
                 right.Dispose();
                 theme.Dispose();
             }
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class MicrophoneTestDialog : Form
+    {
+        private readonly int processId;
+        private readonly Rectangle anchor;
+        private readonly bool dark;
+        private readonly Label device;
+        private readonly Label status;
+        private readonly ProgressBar meter;
+        private CancellationTokenSource testCancellation;
+
+        internal MicrophoneTestDialog(int processId, Rectangle anchor, bool dark)
+        {
+            this.processId = processId;
+            this.anchor = anchor;
+            this.dark = dark && !SystemInformation.HighContrast;
+            Text = "麦克风试音";
+            StartPosition = FormStartPosition.Manual;
+            Location = anchor.Location;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(370, 165);
+            if (this.dark)
+            {
+                BackColor = Color.FromArgb(35, 38, 36);
+                ForeColor = Color.FromArgb(227, 236, 229);
+            }
+
+            device = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, Text = "正在确定试音设备…" };
+            status = new Label { Dock = DockStyle.Fill, Text = "正在准备试音…" };
+            meter = new ProgressBar { Dock = DockStyle.Fill, Maximum = 100, AccessibleName = "麦克风输入电平" };
+            var close = new Button { Text = "关闭", AutoSize = true, Anchor = AnchorStyles.Right };
+            if (this.dark)
+            {
+                close.FlatStyle = FlatStyle.Flat;
+                close.BackColor = Color.FromArgb(52, 64, 57);
+            }
+            close.Click += delegate { Close(); };
+            CancelButton = close;
+
+            var body = new TableLayoutPanel { ColumnCount = 1, RowCount = 4, Dock = DockStyle.Fill,
+                Padding = new Padding(14, 12, 14, 10) };
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            body.Controls.Add(device, 0, 0);
+            body.Controls.Add(status, 0, 1);
+            body.Controls.Add(meter, 0, 2);
+            body.Controls.Add(close, 0, 3);
+            Controls.Add(body);
+            Shown += RunTest;
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            var area = Screen.FromRectangle(anchor).WorkingArea;
+            Location = new Point(
+                Math.Max(area.Left, Math.Min(anchor.Right - Width, area.Right - Width)),
+                Math.Max(area.Top, Math.Min(anchor.Top - Height - 8, area.Bottom - Height)));
+            if (dark) WeixinTheme.ApplyFrame(Handle, WeixinTheme.ThemeMode.Dark);
+        }
+
+        private async void RunTest(object sender, EventArgs args)
+        {
+            var cancellation = new CancellationTokenSource();
+            testCancellation = cancellation;
+            var token = cancellation.Token;
+            float peak = 0;
+            IProgress<string> showDevice = new Progress<string>(name =>
+            {
+                if (IsDisposed || token.IsCancellationRequested || testCancellation == null) return;
+                device.Text = "试音设备  " + name;
+            });
+            IProgress<float> showLevel = new Progress<float>(level =>
+            {
+                if (!IsDisposed && !token.IsCancellationRequested && testCancellation != null)
+                {
+                    meter.Value = LevelPercent(level);
+                    status.Text = "试音中，请说句话。";
+                }
+            });
+            try
+            {
+                await Task.Run(() => WeixinAudio.TestMicrophone(processId, token, showDevice.Report, level =>
+                {
+                    peak = Math.Max(peak, level);
+                    showLevel.Report(level);
+                }), token);
+                if (IsDisposed || token.IsCancellationRequested) return;
+                meter.Value = LevelPercent(peak);
+                status.Text = meter.Value > 0 ? "检测到输入，峰值 " + meter.Value + "%。" :
+                    "未检测到明显输入，请检查静音或选择其他设备。";
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception error)
+            {
+                if (!IsDisposed && !token.IsCancellationRequested)
+                {
+                    if (device.Text == "正在确定试音设备…") device.Text = "无法开始试音";
+                    status.Text = error.Message;
+                    meter.Value = 0;
+                }
+            }
+            finally
+            {
+                testCancellation = null;
+                cancellation.Dispose();
+                if (!IsDisposed && token.IsCancellationRequested) Close();
+            }
+        }
+
+        private static int LevelPercent(float level)
+        {
+            return (int)Math.Round(Math.Max(0, Math.Min(1, level)) * 100);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (!e.Cancel && testCancellation != null && e.CloseReason == CloseReason.UserClosing)
+            {
+                testCancellation.Cancel();
+                status.Text = "正在结束试音…";
+                e.Cancel = true;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && testCancellation != null) testCancellation.Cancel();
             base.Dispose(disposing);
         }
     }

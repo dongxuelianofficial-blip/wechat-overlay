@@ -730,7 +730,7 @@ internal static class WeixinTheme
         return mode != ThemeMode.Unknown && ValidMainWindow(mainWindow) && ApplyFrame(mainWindow, mode);
     }
 
-    private static bool ApplyFrame(IntPtr window, ThemeMode mode)
+    internal static bool ApplyFrame(IntPtr window, ThemeMode mode)
     {
         bool dark = mode == ThemeMode.Dark;
         uint immersive = dark ? 1u : 0u;
